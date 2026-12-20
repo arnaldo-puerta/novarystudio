@@ -8,7 +8,10 @@
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.llaveros.conteo"
+      "bundleIdentifier": "com.llaveros.conteo",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Llaveros usa el micrófono para que dictes los nombres. La voz se procesa solo en tu celular."
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -18,7 +21,10 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.llaveros.conteo"
+      "package": "com.llaveros.conteo",
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -27,11 +33,19 @@
       [
         "expo-speech-recognition",
         {
-          "microphonePermission": "Llaveros usa el micrófono para que dictes los nombres.",
-          "speechRecognitionPermission": "Llaveros convierte tu voz en la lista de nombres.",
+          "microphonePermission": "Llaveros usa el micrófono para que dictes los nombres. La voz se procesa solo en tu celular.",
+          "speechRecognitionPermission": "Llaveros convierte tu voz en la lista de nombres, sin internet.",
           "androidSpeechServicePackages": [
-            "com.google.android.googlequicksearchbox"
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.as"
           ]
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Llaveros usa la cámara para leer tu lista de nombres desde una foto.",
+          "photosPermission": "Llaveros lee tu lista de nombres desde una foto."
         }
       ]
     ]

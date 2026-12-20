@@ -39,3 +39,6 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Modelo de voz (se descarga con `npm run modelo`, pesa demasiado para git)
+assets/modelos/

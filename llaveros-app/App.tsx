@@ -9,6 +9,7 @@ import {
   Modal,
   Platform,
   Pressable,
+  ScrollView,
   Share,
   StyleSheet,
   Text,
@@ -16,9 +17,10 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { Item, aplicar, useDatosGuardados } from './src/estado';
-import { Tipo, analizar, leerLista } from './src/parser';
-import { useDictado } from './src/voz';
+import { Datos, Item, aplicar, cambiarNombre, useDatosGuardados } from './src/estado';
+import { leerFoto } from './src/ocr';
+import { Detectado, Tipo, analizar, leerLista, limpiarOCR } from './src/parser';
+import { NombreMotor, useDictado } from './src/voz';
 
 const C = {
   fondo: '#F4F5F7',
@@ -32,6 +34,7 @@ const C = {
   sobra: '#16A34A',
   sobraFondo: '#DCFCE7',
   nuevo: '#FEF3C7',
+  duda: '#F59E0B',
 };
 
 export default function App() {
@@ -42,6 +45,16 @@ export default function App() {
   );
 }
 
+const resumen = (ds: Detectado[]) =>
+  ds
+    .map((d) => {
+      if (d.op === 'borrar') return `borrado ${d.nombre}`;
+      if (d.cantidad === null) return d.nombre;
+      const signo = d.op === 'sumar' ? '+' : d.op === 'restar' ? '−' : '';
+      return `${d.nombre} ${signo}${d.cantidad}`;
+    })
+    .join(' · ');
+
 function Pantalla() {
   const { datos, setDatos, listo } = useDatosGuardados();
   const [modo, setModo] = useState<Tipo>('falta');
@@ -50,6 +63,7 @@ function Pantalla() {
   const [aviso, setAviso] = useState<{ texto: string; antes: Item[] } | null>(null);
   const [verLista, setVerLista] = useState(false);
   const [verEscribir, setVerEscribir] = useState(false);
+  const [verAjustes, setVerAjustes] = useState(false);
   const listaRef = useRef<FlatList<Item>>(null);
 
   // Nombres que se usan para reconocer: la lista + los que ya se dictaron.
@@ -58,37 +72,59 @@ function Pantalla() {
     [datos.catalogo, datos.items],
   );
 
-  const procesar = (texto: string) => {
-    const detectados = analizar(texto, conocidos);
-    if (!detectados.length) {
-      setAviso({ texto: `No encontré nombres en: “${texto}”`, antes: datos.items });
-      return;
-    }
-    const antes = datos.items;
-    const { lista, tocados } = aplicar(antes, detectados, modo);
+  // Cada dictado se vuelve a interpretar completo sobre cómo estaba la lista al
+  // empezar: así un nombre dicho al final de un tramo y su número al inicio del
+  // siguiente se juntan bien, y DESHACER regresa todo el dictado.
+  const sesion = useRef<{ antes: Item[]; modo: Tipo; conocidos: string[] } | null>(null);
+
+  const aplicarTexto = (texto: string, base: Item[], modoBase: Tipo, nombres: string[]) => {
+    const detectados = analizar(texto, nombres);
+    const { lista, tocados } = aplicar(base, detectados, modoBase);
     setDatos((d) => ({ ...d, items: lista }));
     setResaltados(tocados);
-    const tipos = new Set(detectados.map((d) => d.tipo ?? modo));
+    const tipos = new Set(detectados.filter((d) => d.op !== 'borrar').map((d) => d.tipo ?? modoBase));
     if (tipos.size === 1) setModo([...tipos][0]);
-    setAviso({
-      texto: detectados
-        .map((d) => (d.cantidad === null ? d.nombre : `${d.nombre} ${d.cantidad}`))
-        .join(' · '),
-      antes,
-    });
+    return detectados;
   };
 
-  const dictado = useDictado({ pistas: conocidos, alTerminar: procesar });
+  const dictado = useDictado({
+    motor: datos.motor,
+    pistas: conocidos,
+    alIniciar: () => {
+      sesion.current = { antes: datos.items, modo, conocidos };
+      setAviso(null);
+    },
+    alTexto: (texto, final) => {
+      const s = sesion.current;
+      if (!s) return;
+      const detectados = texto ? aplicarTexto(texto, s.antes, s.modo, s.conocidos) : [];
+      if (final) {
+        sesion.current = null;
+        if (texto) {
+          setAviso({
+            texto: detectados.length ? resumen(detectados) : `No encontré nombres en: “${texto}”`,
+            antes: s.antes,
+          });
+        }
+      }
+    },
+  });
+
+  const procesarEscrito = (texto: string) => {
+    const antes = datos.items;
+    const detectados = aplicarTexto(texto, antes, modo, conocidos);
+    setAviso({ texto: detectados.length ? resumen(detectados) : `No encontré nombres en: “${texto}”`, antes });
+  };
 
   // Quitar resaltado y aviso después de unos segundos.
   useEffect(() => {
-    if (!resaltados.length) return;
-    const t = setTimeout(() => setResaltados([]), 5000);
+    if (!resaltados.length || dictado.ocupado) return;
+    const t = setTimeout(() => setResaltados([]), 6000);
     return () => clearTimeout(t);
-  }, [resaltados]);
+  }, [resaltados, dictado.ocupado]);
   useEffect(() => {
     if (!aviso) return;
-    const t = setTimeout(() => setAviso(null), 8000);
+    const t = setTimeout(() => setAviso(null), 10000);
     return () => clearTimeout(t);
   }, [aviso]);
 
@@ -97,22 +133,21 @@ function Pantalla() {
     return ordenAZ ? [...l].sort((a, b) => a.nombre.localeCompare(b.nombre, 'es')) : l;
   }, [datos.items, modo, ordenAZ]);
 
-  // Llevar la vista al primer nombre que se acaba de dictar.
+  // Llevar la vista al último nombre que se acaba de dictar.
   useEffect(() => {
     if (!resaltados.length) return;
-    const idx = visibles.findIndex((i) => resaltados.includes(i.id));
+    const ultimo = resaltados[resaltados.length - 1];
+    const idx = visibles.findIndex((i) => i.id === ultimo);
     if (idx >= 0) {
-      setTimeout(() => listaRef.current?.scrollToIndex({ index: idx, viewPosition: 0.3, animated: true }), 150);
+      setTimeout(() => listaRef.current?.scrollToIndex({ index: idx, viewPosition: 0.5, animated: true }), 150);
     }
   }, [resaltados]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const totales = useMemo(() => {
-    const suma = (t: Tipo) =>
-      datos.items.filter((i) => i.tipo === t).reduce((s, i) => s + (i.cantidad ?? 0), 0);
-    const nombres = (t: Tipo) => datos.items.filter((i) => i.tipo === t).length;
+    const de = (t: Tipo) => datos.items.filter((i) => i.tipo === t);
     return {
-      falta: { piezas: suma('falta'), nombres: nombres('falta') },
-      sobra: { piezas: suma('sobra'), nombres: nombres('sobra') },
+      falta: { piezas: de('falta').reduce((s, i) => s + (i.cantidad ?? 0), 0), nombres: de('falta').length },
+      sobra: { piezas: de('sobra').reduce((s, i) => s + (i.cantidad ?? 0), 0), nombres: de('sobra').length },
     };
   }, [datos.items]);
 
@@ -139,7 +174,7 @@ function Pantalla() {
         .filter((i) => i.tipo === t)
         .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
       if (!l.length) return '';
-      return `${titulo} (${totales[t].piezas})\n${l.map((i) => `${i.nombre} ${i.cantidad ?? '—'}`).join('\n')}\n`;
+      return `${titulo} (${totales[t].piezas})\n${l.map((i) => `${i.nombre} ${i.cantidad ?? '—'}`).join('\n')}`;
     };
     const texto = [`Llaveros ${fecha}`, bloque('falta', 'FALTAN'), bloque('sobra', 'SOBRAN')]
       .filter(Boolean)
@@ -150,8 +185,32 @@ function Pantalla() {
   const nuevoConteo = () =>
     Alert.alert('¿Empezar conteo nuevo?', 'Se borran las cantidades. La lista de nombres se queda.', [
       { text: 'Cancelar', style: 'cancel' },
-      { text: 'Empezar nuevo', style: 'destructive', onPress: () => setDatos((d) => ({ ...d, items: [] })) },
+      {
+        text: 'Empezar nuevo',
+        style: 'destructive',
+        onPress: () => {
+          setDatos((d) => ({ ...d, items: [] }));
+          setVerAjustes(false);
+        },
+      },
     ]);
+
+  const pulsarMic = () => {
+    if (dictado.estado === 'cargando' || dictado.estado === 'procesando') return;
+    if (dictado.escuchando) {
+      dictado.detener();
+      return;
+    }
+    if (!dictado.disponible) {
+      Alert.alert(
+        'Micrófono no disponible aquí',
+        'Esta versión de la app no trae el motor de voz (por ejemplo, en Expo Go). Usa “Escribir” y el micrófono de tu teclado.',
+      );
+      setVerEscribir(true);
+      return;
+    }
+    dictado.iniciar();
+  };
 
   if (!listo) {
     return (
@@ -171,7 +230,7 @@ function Pantalla() {
         <View style={s.filaBotones}>
           <BotonChico texto={`Lista (${datos.catalogo.length})`} onPress={() => setVerLista(true)} />
           <BotonChico texto="Enviar" onPress={compartir} />
-          <BotonChico texto="Nuevo" onPress={nuevoConteo} />
+          <BotonChico texto="⚙︎" onPress={() => setVerAjustes(true)} etiqueta="Ajustes" />
         </View>
       </View>
 
@@ -212,30 +271,49 @@ function Pantalla() {
             resaltado={resaltados.includes(item.id)}
             onCantidad={(n) => cambiarItem(item.id, { cantidad: n })}
             onOpciones={() => opcionesItem(item)}
+            onElegir={(nombre) =>
+              setDatos((d) => ({
+                ...d,
+                items: nombre === item.nombre
+                  ? d.items.map((i) => (i.id === item.id ? { ...i, dudas: undefined } : i))
+                  : cambiarNombre(d.items, item.id, nombre),
+              }))
+            }
           />
         )}
       />
 
       {/* Lo que se va escuchando */}
-      {(dictado.escuchando || dictado.error) && (
+      {(dictado.ocupado || dictado.error) && (
         <View style={s.escuchando}>
           {dictado.error ? (
-            <Text style={[s.escuchandoTexto, { color: C.falta }]} onPress={dictado.limpiarError}>
+            <Text style={[s.escuchandoTexto, { color: C.falta, fontSize: 16 }]} onPress={dictado.limpiarError}>
               {dictado.error}
             </Text>
           ) : (
             <>
-              <Text style={s.escuchandoTitulo}>
-                Escuchando… di nombre y cantidad ({modo === 'falta' ? 'Faltan' : 'Sobran'})
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                {(dictado.procesando || dictado.estado !== 'escuchando') && (
+                  <ActivityIndicator size="small" color={C.azul} />
+                )}
+                <Text style={s.escuchandoTitulo}>
+                  {dictado.estado === 'cargando'
+                    ? 'Preparando el reconocimiento de voz…'
+                    : dictado.estado === 'procesando'
+                      ? 'Terminando de procesar…'
+                      : `Escuchando (${modo === 'falta' ? 'Faltan' : 'Sobran'}) · sin internet`}
+                </Text>
+              </View>
+              <Text style={s.escuchandoTexto}>
+                {dictado.texto || 'Di nombre y cantidad: “Francisco 3, Pablo 4, Ramírez 8”'}
               </Text>
-              <Text style={s.escuchandoTexto}>{dictado.texto || 'Ej. “Francisco 3, Pablo 4, Ramírez 8”'}</Text>
             </>
           )}
         </View>
       )}
 
       {/* Aviso de lo que se agregó */}
-      {aviso && !dictado.escuchando && (
+      {aviso && !dictado.ocupado && (
         <View style={s.aviso}>
           <Text style={s.avisoTexto} numberOfLines={3}>
             {aviso.texto}
@@ -255,25 +333,12 @@ function Pantalla() {
 
       {/* Barra inferior */}
       <View style={s.barra}>
-        <Pressable style={s.botonLado} onPress={() => setVerEscribir(true)}>
+        <Pressable style={s.botonLado} onPress={() => setVerEscribir(true)} disabled={dictado.ocupado}>
           <Text style={s.botonLadoIcono}>⌨</Text>
           <Text style={s.botonLadoTexto}>Escribir</Text>
         </Pressable>
 
-        <BotonMicrofono
-          escuchando={dictado.escuchando}
-          onPress={() => {
-            if (!dictado.disponible) {
-              Alert.alert(
-                'Micrófono no disponible aquí',
-                'En esta versión de la app no se puede usar el dictado directo. Usa “Escribir” y el micrófono de tu teclado.',
-              );
-              setVerEscribir(true);
-              return;
-            }
-            dictado.escuchando ? dictado.detener() : dictado.iniciar();
-          }}
-        />
+        <BotonMicrofono estado={dictado.estado} nivel={dictado.nivel} onPress={pulsarMic} />
 
         <Pressable style={s.botonLado} onPress={() => setOrdenAZ((v) => !v)}>
           <Text style={s.botonLadoIcono}>⇅</Text>
@@ -296,8 +361,15 @@ function Pantalla() {
         onCerrar={() => setVerEscribir(false)}
         onAgregar={(t) => {
           setVerEscribir(false);
-          procesar(t);
+          procesarEscrito(t);
         }}
+      />
+      <ModalAjustes
+        visible={verAjustes}
+        datos={datos}
+        onMotor={(motor) => setDatos((d) => ({ ...d, motor }))}
+        onNuevo={nuevoConteo}
+        onCerrar={() => setVerAjustes(false)}
       />
     </SafeAreaView>
   );
@@ -310,11 +382,13 @@ function Fila({
   resaltado,
   onCantidad,
   onOpciones,
+  onElegir,
 }: {
   item: Item;
   resaltado: boolean;
   onCantidad: (n: number | null) => void;
   onOpciones: () => void;
+  onElegir: (nombre: string) => void;
 }) {
   const [texto, setTexto] = useState(item.cantidad === null ? '' : String(item.cantidad));
   useEffect(() => setTexto(item.cantidad === null ? '' : String(item.cantidad)), [item.cantidad]);
@@ -322,65 +396,98 @@ function Fila({
   const n = item.cantidad ?? 0;
 
   return (
-    <Pressable
-      onLongPress={onOpciones}
-      style={[s.fila, { borderLeftColor: color }, resaltado && { backgroundColor: C.nuevo }]}
-    >
-      <Pressable style={{ flex: 1 }} onPress={onOpciones} hitSlop={6}>
-        <Text style={s.nombre} numberOfLines={2}>
-          {item.nombre}
-        </Text>
-        {item.cantidad === null && <Text style={s.sinCantidad}>Falta poner cantidad</Text>}
-      </Pressable>
-      <Pressable style={s.mas} onPress={() => onCantidad(Math.max(0, n - 1))} hitSlop={4}>
-        <Text style={s.masTexto}>−</Text>
-      </Pressable>
-      <TextInput
-        style={[s.cantidad, item.cantidad === null && { borderColor: color, borderStyle: 'dashed' }]}
-        value={texto}
-        onChangeText={(t) => {
-          const limpio = t.replace(/\D/g, '').slice(0, 4);
-          setTexto(limpio);
-          onCantidad(limpio === '' ? null : parseInt(limpio, 10));
-        }}
-        keyboardType="number-pad"
-        placeholder="—"
-        placeholderTextColor={C.suave}
-        selectTextOnFocus
-        maxLength={4}
-      />
-      <Pressable style={s.mas} onPress={() => onCantidad(n + 1)} hitSlop={4}>
-        <Text style={s.masTexto}>+</Text>
-      </Pressable>
-    </Pressable>
+    <View style={[s.fila, { borderLeftColor: color }, resaltado && { backgroundColor: C.nuevo }]}>
+      <View style={s.filaArriba}>
+        <Pressable style={{ flex: 1 }} onPress={onOpciones} onLongPress={onOpciones} hitSlop={6}>
+          <Text style={s.nombre} numberOfLines={2}>
+            {item.nombre}
+          </Text>
+          {item.cantidad === null && <Text style={s.sinCantidad}>Falta poner cantidad</Text>}
+        </Pressable>
+        <Pressable style={s.mas} onPress={() => onCantidad(Math.max(0, n - 1))} hitSlop={4}>
+          <Text style={s.masTexto}>−</Text>
+        </Pressable>
+        <TextInput
+          style={[s.cantidad, item.cantidad === null && { borderColor: color, borderStyle: 'dashed' }]}
+          value={texto}
+          onChangeText={(t) => {
+            const limpio = t.replace(/\D/g, '').slice(0, 4);
+            setTexto(limpio);
+            onCantidad(limpio === '' ? null : parseInt(limpio, 10));
+          }}
+          keyboardType="number-pad"
+          placeholder="—"
+          placeholderTextColor={C.suave}
+          selectTextOnFocus
+          maxLength={4}
+        />
+        <Pressable style={s.mas} onPress={() => onCantidad(n + 1)} hitSlop={4}>
+          <Text style={s.masTexto}>+</Text>
+        </Pressable>
+      </View>
+      {!!item.dudas?.length && (
+        <View style={s.dudas}>
+          <Text style={s.dudasTexto}>¿Seguro? También se parece a:</Text>
+          {item.dudas.map((d) => (
+            <Pressable key={d} style={s.dudaBoton} onPress={() => onElegir(d)}>
+              <Text style={s.dudaBotonTexto}>{d}</Text>
+            </Pressable>
+          ))}
+          <Pressable style={[s.dudaBoton, { borderColor: C.borde }]} onPress={() => onElegir(item.nombre)}>
+            <Text style={[s.dudaBotonTexto, { color: C.suave }]}>Sí, {item.nombre}</Text>
+          </Pressable>
+        </View>
+      )}
+    </View>
   );
 }
 
-function BotonMicrofono({ escuchando, onPress }: { escuchando: boolean; onPress: () => void }) {
-  const pulso = useRef(new Animated.Value(1)).current;
+function BotonMicrofono({
+  estado,
+  nivel,
+  onPress,
+}: {
+  estado: 'inactivo' | 'cargando' | 'escuchando' | 'procesando';
+  nivel: number;
+  onPress: () => void;
+}) {
+  const anillo = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (!escuchando) {
-      pulso.setValue(1);
-      return;
-    }
-    const a = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulso, { toValue: 1.15, duration: 600, useNativeDriver: true }),
-        Animated.timing(pulso, { toValue: 1, duration: 600, useNativeDriver: true }),
-      ]),
-    );
-    a.start();
-    return () => a.stop();
-  }, [escuchando, pulso]);
+    Animated.timing(anillo, { toValue: estado === 'escuchando' ? nivel : 0, duration: 90, useNativeDriver: true }).start();
+  }, [nivel, estado, anillo]);
+  const escuchando = estado === 'escuchando';
+  const ocupado = estado === 'cargando' || estado === 'procesando';
 
   return (
-    <Pressable onPress={onPress} accessibilityLabel={escuchando ? 'Terminar de dictar' : 'Dictar nombres'}>
-      <Animated.View
-        style={[s.mic, { transform: [{ scale: pulso }] }, escuchando && { backgroundColor: C.falta }]}
-      >
-        {escuchando ? <View style={s.micParar} /> : <IconoMic />}
-      </Animated.View>
-      <Text style={s.micTexto}>{escuchando ? 'Terminar' : 'Dictar'}</Text>
+    <Pressable
+      onPress={onPress}
+      accessibilityLabel={escuchando ? 'Terminar de dictar' : 'Dictar nombres'}
+      style={{ alignItems: 'center' }}
+    >
+      <View style={{ width: 96, height: 96, alignItems: 'center', justifyContent: 'center' }}>
+        {/* Anillo que crece con la voz: confirma que el micrófono sí oye */}
+        <Animated.View
+          style={[
+            s.micAnillo,
+            {
+              opacity: escuchando ? 0.25 : 0,
+              transform: [{ scale: anillo.interpolate({ inputRange: [0, 1], outputRange: [1, 1.25] }) }],
+            },
+          ]}
+        />
+        <View style={[s.mic, escuchando && { backgroundColor: C.falta }, ocupado && { backgroundColor: C.suave }]}>
+          {ocupado ? (
+            <ActivityIndicator color="#fff" size="large" />
+          ) : escuchando ? (
+            <View style={s.micParar} />
+          ) : (
+            <IconoMic />
+          )}
+        </View>
+      </View>
+      <Text style={s.micTexto}>
+        {estado === 'cargando' ? 'Preparando' : estado === 'procesando' ? 'Procesando' : escuchando ? 'Terminar' : 'Dictar'}
+      </Text>
     </Pressable>
   );
 }
@@ -407,9 +514,13 @@ function IconoMic() {
   );
 }
 
-function BotonChico({ texto, onPress }: { texto: string; onPress: () => void }) {
+function BotonChico({ texto, onPress, etiqueta }: { texto: string; onPress: () => void; etiqueta?: string }) {
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.chico, pressed && { opacity: 0.6 }]}>
+    <Pressable
+      onPress={onPress}
+      accessibilityLabel={etiqueta ?? texto}
+      style={({ pressed }) => [s.chico, pressed && { opacity: 0.6 }]}
+    >
       <Text style={s.chicoTexto}>{texto}</Text>
     </Pressable>
   );
@@ -426,12 +537,50 @@ function Vacio({ modo, hayCatalogo }: { modo: Tipo; hayCatalogo: boolean }) {
       </Text>
       <Text style={s.vacioEjemplo}>“Francisco 3, Pablo 4, Ramírez 8”</Text>
       <Text style={s.vacioTexto}>
-        También puedes decir “faltan …” o “sobran …” para cambiar de lista mientras hablas.
+        También entiende “faltan…”, “sobran…”, “Pablo más 2”, “borra a Juan” y “no, perdón, 5” para corregir.
       </Text>
       {!hayCatalogo && (
         <Text style={[s.vacioTexto, { marginTop: 16, color: C.azul }]}>
-          Consejo: pega primero tu lista de nombres en “Lista” para que reconozca mejor la ortografía.
+          Consejo: primero pon tus nombres en “Lista” (puedes tomarle foto a la hoja) para que los reconozca
+          mejor.
         </Text>
+      )}
+    </View>
+  );
+}
+
+function BotonesFoto({ onTexto }: { onTexto: (texto: string) => void }) {
+  const [leyendo, setLeyendo] = useState(false);
+  const leer = async (origen: 'camara' | 'galeria') => {
+    try {
+      setLeyendo(true);
+      const t = await leerFoto(origen);
+      if (t !== null) {
+        if (!t.trim()) Alert.alert('No se encontró texto', 'Intenta con más luz y la hoja derecha.');
+        else onTexto(t);
+      }
+    } catch (e) {
+      Alert.alert('No se pudo leer la foto', e instanceof Error ? e.message : String(e));
+    } finally {
+      setLeyendo(false);
+    }
+  };
+  return (
+    <View style={s.filaFoto}>
+      {leyendo ? (
+        <View style={[s.botonFoto, { flex: 1 }]}>
+          <ActivityIndicator color={C.azul} />
+          <Text style={s.botonFotoTexto}>Leyendo la foto…</Text>
+        </View>
+      ) : (
+        <>
+          <Pressable style={s.botonFoto} onPress={() => leer('camara')}>
+            <Text style={s.botonFotoTexto}>📷 Tomar foto</Text>
+          </Pressable>
+          <Pressable style={s.botonFoto} onPress={() => leer('galeria')}>
+            <Text style={s.botonFotoTexto}>🖼 Elegir foto</Text>
+          </Pressable>
+        </>
       )}
     </View>
   );
@@ -468,9 +617,18 @@ function ModalLista({
             </Pressable>
           </View>
           <Text style={s.modalAyuda}>
-            Pega o escribe los nombres y apellidos que manejas, uno por renglón (o separados por coma). Así la
-            app los escribe bien aunque se escuchen diferente. {cuantos} nombres.
+            Los nombres y apellidos que manejas, uno por renglón. Así la app los escribe bien aunque se escuchen
+            diferente. Puedes tomarle foto a tu hoja. {cuantos} nombres.
           </Text>
+          <View style={{ paddingHorizontal: 16 }}>
+            <BotonesFoto
+              onTexto={(t) => {
+                const nuevos = leerLista(t);
+                setTexto((actual) => leerLista(`${actual}\n${nuevos.join('\n')}`).join('\n'));
+                Alert.alert('Foto leída', `Se encontraron ${nuevos.length} nombres. Revísalos antes de guardar.`);
+              }}
+            />
+          </View>
           <TextInput
             style={s.areaTexto}
             value={texto}
@@ -506,18 +664,16 @@ function ModalEscribir({
 
   return (
     <Modal visible={visible} animationType="fade" transparent onRequestClose={onCerrar}>
-      <KeyboardAvoidingView
-        style={s.fondoOscuro}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      >
+      <KeyboardAvoidingView style={s.fondoOscuro} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
         <Pressable style={{ flex: 1 }} onPress={onCerrar} />
         <View style={s.hoja}>
           <Text style={s.hojaTitulo}>Escribir nombres ({modo === 'falta' ? 'Faltan' : 'Sobran'})</Text>
           <Text style={[s.modalAyuda, { paddingHorizontal: 0 }]}>
-            Escribe o usa el micrófono del teclado: “Pablo 4, Juan 2, Ramírez 8”.
+            Escribe “Pablo 4, Juan 2, Ramírez 8”, o tómale foto a tus notas.
           </Text>
+          <BotonesFoto onTexto={(t) => setTexto((a) => (a ? `${a}\n` : '') + limpiarOCR(t))} />
           <TextInput
-            style={[s.areaTexto, { minHeight: 90, flex: 0, marginHorizontal: 0 }]}
+            style={[s.areaTexto, { minHeight: 90, maxHeight: 220, flex: 0, marginHorizontal: 0 }]}
             value={texto}
             onChangeText={setTexto}
             multiline
@@ -536,6 +692,92 @@ function ModalEscribir({
           </Pressable>
         </View>
       </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+function ModalAjustes({
+  visible,
+  datos,
+  onMotor,
+  onNuevo,
+  onCerrar,
+}: {
+  visible: boolean;
+  datos: Datos;
+  onMotor: (m: NombreMotor) => void;
+  onNuevo: () => void;
+  onCerrar: () => void;
+}) {
+  const opciones: { id: NombreMotor; titulo: string; texto: string }[] = [
+    {
+      id: 'whisper',
+      titulo: 'Whisper (recomendado)',
+      texto:
+        'Inteligencia artificial de reconocimiento de voz incluida dentro de la app. Funciona 100% sin internet en cualquier celular y usa tu lista de nombres para acertar mejor.',
+    },
+    {
+      id: 'telefono',
+      titulo: 'Motor del teléfono',
+      texto:
+        'El reconocimiento de voz del propio celular, forzado a trabajar sin internet. Es más ligero, pero necesita tener descargado el español sin conexión.',
+    },
+  ];
+  const descargar = async () => {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { MotorTelefono } = require('./src/voz/telefono');
+      const r = await MotorTelefono.descargarIdioma();
+      Alert.alert('Español sin conexión', r?.message ?? 'Listo.');
+    } catch (e) {
+      Alert.alert('No se pudo abrir la descarga', String(e));
+    }
+  };
+
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onCerrar}>
+      <SafeAreaView style={s.raiz} edges={['top', 'bottom']}>
+        <View style={s.modalEncabezado}>
+          <View style={{ width: 60 }} />
+          <Text style={s.modalTitulo}>Ajustes</Text>
+          <Pressable onPress={onCerrar} hitSlop={10} style={{ width: 60, alignItems: 'flex-end' }}>
+            <Text style={s.modalGuardar}>Listo</Text>
+          </Pressable>
+        </View>
+        <ScrollView contentContainerStyle={{ padding: 16, gap: 12 }}>
+          <Text style={s.seccion}>Motor de voz</Text>
+          {opciones.map((o) => {
+            const activo = datos.motor === o.id;
+            return (
+              <Pressable key={o.id} onPress={() => onMotor(o.id)} style={[s.opcion, activo && s.opcionActiva]}>
+                <View style={[s.radio, activo && s.radioActivo]} />
+                <View style={{ flex: 1 }}>
+                  <Text style={s.opcionTitulo}>{o.titulo}</Text>
+                  <Text style={s.opcionTexto}>{o.texto}</Text>
+                  {o.id === 'telefono' && activo && Platform.OS === 'android' && (
+                    <Pressable onPress={descargar} style={{ marginTop: 8 }}>
+                      <Text style={s.chicoTexto}>Descargar español sin conexión</Text>
+                    </Pressable>
+                  )}
+                </View>
+              </Pressable>
+            );
+          })}
+
+          <Text style={[s.seccion, { marginTop: 12 }]}>Privacidad</Text>
+          <Text style={s.opcionTexto}>
+            La app no usa internet: la voz, las fotos y tus listas se procesan y se guardan solo en este celular.
+          </Text>
+
+          <Text style={[s.seccion, { marginTop: 12 }]}>Conteo</Text>
+          <Text style={s.opcionTexto}>
+            {datos.items.length} nombres en el conteo · {datos.catalogo.length} en la lista.
+          </Text>
+          <Pressable style={[s.botonGrande, { backgroundColor: C.falta }]} onPress={onNuevo}>
+            <Text style={s.botonGrandeTexto}>Empezar conteo nuevo</Text>
+          </Pressable>
+        </ScrollView>
+      </SafeAreaView>
     </Modal>
   );
 }
@@ -579,8 +821,6 @@ const s = StyleSheet.create({
   pestanaSub: { fontSize: 12, color: C.suave, marginTop: 2 },
 
   fila: {
-    flexDirection: 'row',
-    alignItems: 'center',
     backgroundColor: C.tarjeta,
     borderRadius: 12,
     paddingVertical: 10,
@@ -588,8 +828,42 @@ const s = StyleSheet.create({
     paddingRight: 8,
     marginBottom: 8,
     borderLeftWidth: 5,
-    gap: 6,
   },
+  filaArriba: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  dudas: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 8 },
+  dudasTexto: { fontSize: 13, color: C.duda, fontWeight: '700' },
+  dudaBoton: { borderWidth: 1.5, borderColor: C.duda, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 5 },
+  dudaBotonTexto: { fontSize: 14, fontWeight: '700', color: C.texto },
+  micAnillo: { position: 'absolute', width: 96, height: 96, borderRadius: 48, backgroundColor: C.falta },
+  filaFoto: { flexDirection: 'row', gap: 10, marginBottom: 12 },
+  botonFoto: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: C.tarjeta,
+    borderWidth: 1,
+    borderColor: C.borde,
+  },
+  botonFotoTexto: { fontSize: 15, fontWeight: '700', color: C.azul },
+  seccion: { fontSize: 13, fontWeight: '800', color: C.suave, textTransform: 'uppercase', letterSpacing: 0.5 },
+  opcion: {
+    flexDirection: 'row',
+    gap: 12,
+    padding: 14,
+    borderRadius: 14,
+    backgroundColor: C.tarjeta,
+    borderWidth: 2,
+    borderColor: C.borde,
+  },
+  opcionActiva: { borderColor: C.azul },
+  radio: { width: 22, height: 22, borderRadius: 11, borderWidth: 2, borderColor: C.borde, marginTop: 2 },
+  radioActivo: { borderColor: C.azul, borderWidth: 7 },
+  opcionTitulo: { fontSize: 17, fontWeight: '800', color: C.texto, marginBottom: 4 },
+  opcionTexto: { fontSize: 14, color: C.suave, lineHeight: 20 },
   nombre: { fontSize: 20, fontWeight: '700', color: C.texto },
   sinCantidad: { fontSize: 12, color: C.suave, marginTop: 2 },
   mas: {
@@ -648,8 +922,8 @@ const s = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingTop: 10,
-    paddingBottom: 6,
+    paddingTop: 2,
+    paddingBottom: 4,
     backgroundColor: C.tarjeta,
     borderTopWidth: 1,
     borderTopColor: C.borde,
